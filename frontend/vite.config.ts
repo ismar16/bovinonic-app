@@ -12,6 +12,8 @@ export default defineConfig({
 				runes: ({ filename }) =>
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
+			// The same cached HTML serves deep links such as /animals/:id offline.
+			paths: { relative: false },
 			adapter: adapter()
 		}),
 		SvelteKitPWA({
@@ -32,7 +34,10 @@ export default defineConfig({
 			},
 			workbox: {
 				navigateFallback: '/',
-				globPatterns: ['**/*.{js,css,html,svg,png,woff2}']
+				globPatterns: [
+					'client/**/*.{js,css,ico,svg,png,webp,woff2,webmanifest}',
+					'prerendered/**/*.{html,json}'
+				]
 			},
 			devOptions: {
 				enabled: false
