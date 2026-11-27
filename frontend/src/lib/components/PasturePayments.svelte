@@ -51,7 +51,7 @@
 		try {
 			if (editing && await reviewFinancialPending('pasture_payments',id)) { message = 'Este pago ya fue confirmado. Se conservó el comprobante.'; show = false; return; }
 			if (selected.some((a) => !eligible.some((r) => r.animal === a))) throw new Error('Revisá los animales que corresponden a este período.');
-			const draft = validatePasturePayment({ id, farm:agreement.farm, agreement:agreement.id, period:period+'-01', date, price_per_animal:price, notes, animal_ids:selected },agreement,payments,farmDate());
+			const draft = validatePasturePayment($state.snapshot({ id, farm:agreement.farm, agreement:agreement.id, period:period+'-01', date, price_per_animal:price, notes, animal_ids:selected }),agreement,payments,farmDate());
 			await enqueue('pasture_payments',{...draft}); pendingIds = [...pendingIds,id]; show = false; message = 'Mensualidad guardada. Revisá su confirmación en el historial.';
 		} catch (cause) { error = errorMessage(cause); } finally { saving = false; }
 	}

@@ -252,3 +252,10 @@ Verificación: 71 pruebas del cliente aprobadas; Svelte/TypeScript sin errores n
 La generación de cliente, servidor, HTML prerenderizado y service worker termina correctamente. El empaquetado final de Vercel sigue fallando localmente por EPERM al crear enlaces simbólicos en Windows, incluso al repetir fuera del entorno restringido. No se desplegó esta corrección ni se modificaron datos de producción.
 
 Pendiente de aceptación en el teléfono después del despliegue: abrir desde el icono con conexión, esperar la actualización y sincronización, activar modo avión, cerrar completamente la aplicación, volver a abrir desde el icono, consultar hato y fichas, guardar un registro y comprobar su sincronización al recuperar internet. Repetir después de reiniciar el teléfono sin red. Esta revisión de compilación no sustituye esa prueba real.
+
+## Guardado de mensualidades con selección reactiva — 26/11/2026
+
+El formulario entregaba `selected`, un arreglo reactivo de Svelte, a `validatePasturePayment`. Su `structuredClone` rechazaba ese proxy antes de guardar la mensualidad y mostraba un error técnico en pantalla. Se toma `$state.snapshot` de los datos del formulario antes de validarlos, igual que en ventas y acuerdos.
+
+Se añadió una regresión que ejecuta el manejador real de envío del componente con el proxy y snapshot reales de Svelte. Falló antes de la corrección y pasó después: conserva la selección, normaliza el precio, calcula el total exacto y escribe un único pago con su entrada pendiente de sincronización. Las 72 pruebas del cliente pasaron. No se ingresaron pagos de prueba en producción.
+Comprobación Svelte/TypeScript: 0 errores y 0 advertencias.

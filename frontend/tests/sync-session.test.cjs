@@ -107,6 +107,54 @@ test('monthly rent multiplies exact cents by selected animals and preserves the 
   assert.equal(helper.rentTotal({...payment,total:undefined}),'3001.50');
 });
 
+test('monthly rent form saves real Svelte reactive animal selections without clone errors', async () => {
+  const { proxy, snapshot } = await import('svelte/internal/client');
+  const { helper, agreement, draft } = pastureFixture();
+  const { sync, db } = setup();
+  const selected = proxy([...draft.animal_ids]);
+  const original = [...selected];
+  assert.throws(() => structuredClone({ animal_ids: selected }), { name: 'DataCloneError' });
+
+  // Execute the actual submit handler with Svelte's real proxy/snapshot runtime.
+  // Helper-only tests use plain arrays and do not expose this browser failure.
+  const component = readFileSync(join(__dirname, '../src/lib/components/PasturePayments.svelte'), 'utf8');
+  const script = component.match(/<script[^>]*>([\s\S]*?)<\/script>/)[1];
+  const parsed = ts.createSourceFile('PasturePayments.ts', script, ts.ScriptTarget.Latest, true);
+  const handler = parsed.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'save');
+  assert.ok(handler, 'Monthly rent submit handler must exist');
+  const code = ts.transpileModule(`
+    const { agreement, selected, payments, id, period, date, price, notes,
+      validatePasturePayment, enqueue, farmDate, $state } = context;
+    const $currentFarm = { role: 'admin' };
+    const eligible = agreement.animals;
+    const pendingAgreement = false, editing = false;
+    const errorMessage = (cause) => cause.message;
+    let saving = false, error = '', message = '', pendingIds = [], show = true;
+    ${handler.getText(parsed)}
+    return save({ preventDefault() {} }).then(() => ({ error, message, pendingIds, show, saving }));
+  `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const submit = new Function('context', code);
+  const result = await submit({
+    agreement, selected, payments: proxy([]), id: draft.id, period: draft.period.slice(0, 7),
+    date: draft.date, price: draft.price_per_animal, notes: draft.notes,
+    validatePasturePayment: helper.validatePasturePayment,
+    enqueue: sync.enqueue, farmDate: () => '2026-10-17', $state: { snapshot }
+  });
+
+  assert.equal(result.error, '');
+  assert.equal(result.show, false);
+  assert.equal(result.saving, false);
+  assert.deepEqual(result.pendingIds, [draft.id]);
+  assert.deepEqual([...selected], original);
+  const payment = await db.pasture_payments.get(draft.id);
+  assert.equal(payment.total, '3001.50');
+  assert.equal(payment.price_per_animal, '200.10');
+  assert.deepEqual(payment.animal_ids, original);
+  const queued = await db.outbox.toArray();
+  assert.equal(queued.length, 1);
+  assert.deepEqual(queued[0].payload, payment);
+});
+
 test('monthly rent validates periods dates rates animal membership and overlapping pending receipts', () => {
   const {helper,agreement,draft}=pastureFixture();
   for(const patch of [{period:'2026-08-01'},{period:'2026-11-01'},{period:'2026-10-02'},{period:'2026-99-01'},{date:'2026-09-30'},{date:'2026-10-18'},{price_per_animal:'0'},{price_per_animal:'-1'},{price_per_animal:'1.001'},{animal_ids:[]},{animal_ids:['a0','a0']},{animal_ids:['other']},{farm:'other'},{notes:'x'.repeat(501)}])assert.throws(()=>helper.validatePasturePayment({...draft,...patch},agreement,[],'2026-10-17'),JSON.stringify(patch));
