@@ -440,6 +440,7 @@ class FarmMembershipSerializer(serializers.ModelSerializer):
 
 
 class AgreementWithdrawalSerializer(FarmScopedSerializer):
+    batch_size = serializers.IntegerField(min_value=1, max_value=500, required=False, default=1)
     accept_loss = serializers.BooleanField(write_only=True, required=False, default=False)
     rent_statement = serializers.SerializerMethodField()
     final_weight = serializers.DecimalField(max_digits=7, decimal_places=2, min_value=Decimal('.01'), allow_null=True, required=False)
@@ -448,7 +449,7 @@ class AgreementWithdrawalSerializer(FarmScopedSerializer):
 
     class Meta:
         model = AgreementWithdrawal
-        fields = ['id', 'farm', 'agreement', 'animal', 'date', 'reason', 'destination', 'notes',
+        fields = ['id', 'farm', 'batch_id', 'batch_size', 'agreement', 'animal', 'date', 'reason', 'destination', 'notes',
                   'animal_version', 'agreement_version', 'final_weight', 'price_per_kg', 'monthly_rate',
                   'result', 'rent_statement', 'accept_loss', 'updated_at']
         read_only_fields = ['result', 'updated_at']

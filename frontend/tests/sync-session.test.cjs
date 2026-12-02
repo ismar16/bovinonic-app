@@ -267,6 +267,47 @@ test('withdrawal upload waits for compatible server and recovers acknowledgement
   await sync.syncNow();assert.equal(uploads,1);assert.equal(await db.outbox.count(),0);assert.equal((await db.animals.get(animal.id)).paddock,'home');
 });
 
+test('withdrawal lists validate every animal before queueing and reject duplicates or mixed destinations',()=>{
+  const {withdrawals,agreement,animal,draft}=withdrawalFixture();const other={...animal,id:'a1'};
+  const inputs=[draft,{...draft,id:'second',animal:other.id}];
+  const rows=withdrawals.validateWithdrawalBatch(inputs,agreement,[animal,other],[],'2026-12-01','batch');
+  assert.equal(rows.length,2);assert.ok(rows.every(r=>r.batch_id==='batch'&&r.batch_size===2));
+  assert.throws(()=>withdrawals.validateWithdrawalBatch([draft,{...inputs[1],final_weight:null}],agreement,[animal,other],[],'2026-12-01','batch'),/A1/);
+  assert.throws(()=>withdrawals.validateWithdrawalBatch([draft,{...inputs[1],animal:animal.id}],agreement,[animal,other],[],'2026-12-01','batch'),/repetidos/);
+  assert.throws(()=>withdrawals.validateWithdrawalBatch([draft,{...inputs[1],destination:'different'}],agreement,[animal,other],[],'2026-12-01','batch'),/destino/);
+});
+
+test('synchronization sends a twenty five animal withdrawal list whole despite the ordinary chunk limit',async()=>{
+  const {sync,db,api}=setup();
+  const list=Array.from({length:25},(_,i)=>({id:`return-${i}`,animal:`a${i}`,batch_id:'group',batch_size:25}));
+  await sync.enqueueMany(Array.from({length:19},(_,i)=>({collection:'owners',payload:{id:`owner-${i}`}})));
+  await sync.enqueueMany(list.map(payload=>({collection:'agreement_withdrawals',payload})));
+  const calls=[];api.syncState=async()=>({data_version:0,farm_name:'A',features:['agreement-withdrawals-v1','agreement-withdrawal-batches-v1']});
+  api.pushBatch=async(_farm,collections)=>{calls.push(collections);return Object.fromEntries(Object.entries(collections).map(([key,rows])=>[key,rows.map(r=>({id:r.id}))]));};
+  await sync.syncNow();
+  assert.equal(calls.length,2);assert.equal(calls[0].owners.length,19);assert.equal(calls[1].agreement_withdrawals.length,25);assert.equal(await db.outbox.count(),0);
+});
+
+test('partial acknowledgement never removes part of a withdrawal list and complete receipt recovers it',async()=>{
+  const {sync,db,api}=setup();const rows=Array.from({length:25},(_,i)=>({id:`return-${i}`,animal:`a${i}`,batch_id:'group',batch_size:25}));
+  await sync.enqueueMany(rows.map(payload=>({collection:'agreement_withdrawals',payload})));
+  api.syncState=async()=>({data_version:0,farm_name:'A',features:['agreement-withdrawals-v1','agreement-withdrawal-batches-v1']});
+  api.pushBatch=async()=>({agreement_withdrawals:rows.slice(0,24).map(r=>({id:r.id}))});
+  await sync.syncNow();assert.equal(await db.outbox.count(),25);
+  api.withdrawalBatchReceipt=async()=>({records:[]});assert.equal(await sync.reviewWithdrawalBatch('group',rows.map(r=>r.id)),false);assert.equal(await db.outbox.count(),25);
+  api.withdrawalBatchReceipt=async()=>({records:rows.map(r=>({...r,result:{movement:'one-movement'}}))});
+  assert.equal(await sync.reviewWithdrawalBatch('group',rows.map(r=>r.id)),true);assert.equal(await db.outbox.count(),0);assert.equal(await db.agreement_withdrawals.count(),25);
+});
+
+test('editing an unconfirmed withdrawal list replaces all previous pending members',async()=>{
+  const {sync,db}=setup();
+  await sync.enqueueMany([{collection:'agreement_withdrawals',payload:{id:'a',batch_id:'group',batch_size:2}},{collection:'agreement_withdrawals',payload:{id:'b',batch_id:'group',batch_size:2}}]);
+  await sync.enqueueMany([{collection:'agreement_withdrawals',payload:{id:'a',batch_id:'group',batch_size:2}},{collection:'agreement_withdrawals',payload:{id:'c',batch_id:'group',batch_size:2}}],['a','b']);
+  assert.equal(await db.outbox.count(),2);assert.equal(await db.agreement_withdrawals.get('b'),undefined);assert.ok(await db.agreement_withdrawals.get('c'));
+  const pending=await db.outbox.toArray();assert.equal(sync.uploadChunks(pending).length,1);
+  assert.throws(()=>sync.uploadChunks(pending.slice(0,1)),/incompleta/);
+});
+
 test('rental payments require admin and remain recoverable after losing the confirmation', async () => {
   const {sync,db,api,stores}=setup();const {helper,agreement,draft}=pastureFixture();const payment=helper.validatePasturePayment(draft,agreement,[],'2026-10-17');
   stores.currentFarm.value.role='technician';await assert.rejects(sync.enqueue('pasture_payments',payment),/rol/);

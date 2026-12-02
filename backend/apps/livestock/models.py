@@ -244,6 +244,8 @@ class PasturePayment(TimeStampedModel):
 
 
 class AgreementWithdrawal(TimeStampedModel):
+    batch_id = models.UUIDField(null=True, blank=True, db_index=True)
+    batch_size = models.PositiveSmallIntegerField(default=1, db_default=1)
     farm = models.ForeignKey(Farm, on_delete=models.CASCADE)
     agreement = models.ForeignKey(AnimalAgreement, on_delete=models.PROTECT, related_name='withdrawals')
     animal = models.ForeignKey(Animal, on_delete=models.PROTECT, related_name='agreement_withdrawals')

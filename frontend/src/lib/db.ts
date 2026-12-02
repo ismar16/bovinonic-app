@@ -217,6 +217,7 @@ export interface RentStatement {
 	monthly_rate: string; total: string; paid: string; balance: string; cycles: RentCycle[];
 }
 export interface AgreementWithdrawal {
+	batch_id?: string | null; batch_size?: number;
 	id: string; farm: string; agreement: string; animal: string; date: string; reason: string;
 	destination: string; notes: string; animal_version: string; agreement_version: string;
 	final_weight: string | null; price_per_kg: string | null; monthly_rate: string | null;

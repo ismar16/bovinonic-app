@@ -9,4 +9,4 @@ class ReleaseView(APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):
-        return Response({'release': 'agreement-withdrawals-v1'}, headers={'Cache-Control': 'no-store'})
+        return Response({'release': 'agreement-withdrawals-v2'}, headers={'Cache-Control': 'no-store'})

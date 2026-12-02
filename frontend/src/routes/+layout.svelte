@@ -10,7 +10,7 @@
 	import QuickActionsFab from '$lib/components/QuickActionsFab.svelte';
 	import TopBar from '$lib/components/TopBar.svelte';
 	import { syncNow, refreshPendingCount, startAutoSync } from '$lib/sync';
-	import { currentFarm, sessionUser, pendingCount, syncing } from '$lib/stores';
+	import { currentFarm, sessionUser, pendingCount, syncing, withdrawalFormOpen } from '$lib/stores';
 	import { restoreSession } from '$lib/session';
 	import { ApiError } from '$lib/api';
 	import { errorMessage } from '$lib/forms';
@@ -62,6 +62,6 @@
 	</main>
 	{#if !isLogin && sessionReady}
 		<BottomNav />
-		{#if !isForm}<QuickActionsFab />{/if}
+		{#if !isForm && !$withdrawalFormOpen}<QuickActionsFab />{/if}
 	{/if}
 </div>

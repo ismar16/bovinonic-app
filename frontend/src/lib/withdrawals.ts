@@ -32,3 +32,13 @@ export function validateWithdrawal(input: AgreementWithdrawal, agreement: Animal
 	delete data.result; delete data.rent_statement; delete data.updated_at;
 	return data;
 }
+
+export function validateWithdrawalBatch(inputs:AgreementWithdrawal[],agreement:AnimalAgreement,animals:Animal[],payments:PasturePayment[],today:string,batchId:string):AgreementWithdrawal[]{
+	if(!inputs.length||inputs.length>500)throw new Error('Agregá entre 1 y 500 animales a la lista.');
+	if(new Set(inputs.map((r)=>r.animal)).size!==inputs.length||new Set(inputs.map((r)=>r.id)).size!==inputs.length)throw new Error('La lista contiene animales repetidos.');
+	if(inputs.some((r)=>['agreement','date','destination','reason','notes'].some((key)=>r[key as keyof AgreementWithdrawal]!==inputs[0][key as keyof AgreementWithdrawal])))throw new Error('Revisá la fecha y el destino común de la lista.');
+	return inputs.map((input)=>{
+		try{return {...validateWithdrawal(input,agreement,animals.find((a)=>a.id===input.animal),payments,today),batch_id:batchId,batch_size:inputs.length};}
+		catch(cause){const tag=agreement.animals.find((r)=>r.animal===input.animal)?.tag??'Animal';throw new Error(`${tag}: ${cause instanceof Error?cause.message:'Revisá los datos del retiro.'}`);}
+	});
+}

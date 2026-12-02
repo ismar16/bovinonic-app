@@ -212,4 +212,47 @@ class AgreementWithdrawalTests(TestCase):
     def test_release_marker_is_public_but_contains_no_farm_data(self):
         response=self.client.get('/api/release')
         self.assertEqual(response.status_code,200)
-        self.assertEqual(response.data,{'release':'agreement-withdrawals-v1'})
+        self.assertEqual(response.data,{'release':'agreement-withdrawals-v2'})
+
+    def batch(self, agreement, animals):
+        batch_id=str(uuid.uuid4())
+        return [{**self.withdrawal(agreement,animal), 'batch_id':batch_id,'batch_size':len(animals)} for animal in animals]
+
+    def test_batch_of_twenty_five_returns_one_movement_and_retries_as_one_confirmation(self):
+        self.login('boss')
+        animals=[self.animal]+[Animal.objects.create(farm=self.farm,tag=f'BATCH-{i}',sex='M',category='calf') for i in range(24)]
+        agreement=self.agreement(animals)
+        rows=self.batch(agreement,animals)
+        for _ in range(2):
+            response=self.push(agreement_withdrawals=rows)
+            self.assertEqual(response.status_code,200,response.content)
+        self.assertEqual(AgreementWithdrawal.objects.count(),25)
+        self.assertEqual(PaddockMovement.objects.count(),1)
+        self.assertEqual(len(PaddockMovement.objects.get().animals),25)
+        self.assertEqual(Animal.objects.filter(paddock_id=rows[0]['destination']).count(),25)
+        receipt=self.client.get('/api/sales/receipt',{'farm':str(self.farm.id),'collection':'agreement_withdrawals','batch_id':rows[0]['batch_id']})
+        self.assertEqual(receipt.status_code,200)
+        self.assertEqual(len(receipt.data['records']),25)
+        self.assertEqual({r['batch_size'] for r in receipt.data['records']},{25})
+
+    def test_invalid_animal_rolls_back_entire_selected_list_and_location(self):
+        self.login('boss');other=Animal.objects.create(farm=self.farm,tag='INVALID-BATCH',sex='M',category='calf')
+        agreement=self.agreement([self.animal,other]);rows=self.batch(agreement,[self.animal,other])
+        rows[1]['final_weight']=None
+        response=self.push(agreement_withdrawals=rows)
+        self.assertEqual(response.status_code,400)
+        self.assertFalse(AgreementWithdrawal.objects.exists());self.assertFalse(PaddockMovement.objects.exists())
+        self.animal.refresh_from_db();self.assertIsNone(self.animal.paddock_id)
+        agreement.refresh_from_db();self.assertEqual(agreement.status,'active');self.assertIsNone(agreement.animals[0]['final_weight'])
+
+    def test_incomplete_or_rewritten_confirmed_lists_are_rejected(self):
+        self.login('boss');other=Animal.objects.create(farm=self.farm,tag='COMPLETE',sex='M',category='calf')
+        agreement=self.agreement([self.animal,other]);rows=self.batch(agreement,[self.animal,other])
+        self.assertEqual(self.push(agreement_withdrawals=rows[:1]).status_code,400)
+        self.assertFalse(AgreementWithdrawal.objects.exists())
+        mixed=copy.deepcopy(rows);mixed[1]['date']='2026-11-16'
+        self.assertEqual(self.push(agreement_withdrawals=mixed).status_code,400)
+        self.assertEqual(self.push(agreement_withdrawals=rows).status_code,200)
+        self.assertEqual(self.push(agreement_withdrawals=[{**rows[0],'batch_size':1}]).status_code,400)
+        self.login()
+        self.assertEqual(self.client.get('/api/sales/receipt',{'farm':str(self.farm.id),'collection':'agreement_withdrawals','batch_id':rows[0]['batch_id']}).status_code,403)

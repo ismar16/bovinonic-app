@@ -2,7 +2,7 @@ import { browser } from '$app/environment';
 import { get } from 'svelte/store';
 
 import { errorMessage } from './forms';
-import { ApiError, pull, pushBatch, syncState, financialReceipt } from './api';
+import { ApiError, pull, pushBatch, syncState, financialReceipt, withdrawalBatchReceipt } from './api';
 import { db, type OutboxRecord } from './db';
 import { availableFarms, currentFarm, lastSyncResult, online, pendingCount, sessionChanging, sessionNotice, syncError, syncing, syncWarnings } from './stores';
 
@@ -46,6 +46,7 @@ export async function reviewFinancialPending(collection: 'sales' | 'sale_payment
 	sessionChanging.set(true);
 	try {
 		const response = await financialReceipt(farm.id, collection, id);
+		if(collection==='agreement_withdrawals' && response.record?.batch_id && Number(response.record.batch_size)>1) throw new Error('Este retiro pertenece a una lista. Revisá la confirmación completa.');
 		if (!response.record && !(discardUnconfirmed && ['paddock_movements','pasture_payments','calvings','agreement_withdrawals'].includes(collection))) return false;
 		await db.transaction('rw', [db.outbox, db[collection]], async () => {
 			const pending = (await db.outbox.toArray()).filter((r) => r.collection === collection && r.record_id === id);
@@ -68,7 +69,7 @@ export async function enqueue(collection: PendingWrite['collection'], payload: P
 }
 
 /** Save a whole local operation or nothing: lots and bulk entry cannot be half-saved. */
-export async function enqueueMany(records: PendingWrite[]): Promise<void> {
+export async function enqueueMany(records: PendingWrite[], replaceWithdrawalIds: string[] = []): Promise<void> {
     const farm = get(currentFarm);
     if (!farm) throw new Error('Seleccioná una finca antes de guardar.');
     if (get(sessionChanging)) throw new Error('Esperá a que termine el cambio de sesión.');
@@ -83,6 +84,14 @@ export async function enqueueMany(records: PendingWrite[]): Promise<void> {
     const tables = [db.outbox, ...new Set(normalized.map((record) => db[record.collection]))];
     await db.transaction('rw', tables, async () => {
         if (get(sessionChanging) || get(currentFarm)?.id !== farm.id || (get(currentFarm)?.dataVersion ?? 0) !== (farm.dataVersion ?? 0)) throw new Error('La finca cambió. Revisá el formulario antes de guardar.');
+        if(replaceWithdrawalIds.length){
+            if(get(syncing)) throw new Error('Esperá a que termine la sincronización antes de corregir la lista.');
+            if(normalized.some((r)=>r.collection!=='agreement_withdrawals')) throw new Error('La corrección solo puede reemplazar retiros pendientes.');
+            const old=(await db.outbox.toArray()).filter((r)=>r.collection==='agreement_withdrawals'&&replaceWithdrawalIds.includes(r.record_id));
+            if(new Set(old.map((r)=>r.record_id)).size!==new Set(replaceWithdrawalIds).size) throw new Error('La lista cambió. Revisá su confirmación antes de corregirla.');
+            await db.outbox.bulkDelete(old.map((r)=>r.id!));
+            await db.agreement_withdrawals.bulkDelete(replaceWithdrawalIds);
+        }
         for (const { collection, payload } of normalized) {
             if (collection === 'sales' || collection === 'sale_payments' || collection === 'sale_expenses' || collection === 'paddock_movements' || collection === 'pasture_payments' || collection === 'calvings' || collection === 'agreement_withdrawals') {
                 const previous = (await db.outbox.toArray()).filter((r) => r.collection === collection && r.record_id === payload.id);
@@ -95,6 +104,47 @@ export async function enqueueMany(records: PendingWrite[]): Promise<void> {
     });
     await refreshPendingCount();
     if (records.length) for (const listener of savedListeners) listener();
+}
+
+export function uploadChunks(pending: OutboxRecord[]): OutboxRecord[][] {
+	const groups=new Map<string,OutboxRecord[]>();
+	for(const row of pending) if(row.collection==='agreement_withdrawals'&&row.payload.batch_id){const key=String(row.payload.batch_id);groups.set(key,[...groups.get(key)??[],row]);}
+	for(const rows of groups.values()){
+		const size=rows[0].payload.batch_size;
+		if(!Number.isSafeInteger(size)||Number(size)<1||Number(size)>500||rows.length!==size||new Set(rows.map((r)=>r.record_id)).size!==size||rows.some((r)=>r.payload.batch_size!==size)) throw new Error('La lista de retiros está incompleta. Revisala antes de sincronizar.');
+	}
+	const chunks:OutboxRecord[][]=[],seen=new Set<string>();let current:OutboxRecord[]=[];
+	for(const row of pending){
+		const key=row.collection==='agreement_withdrawals'&&row.payload.batch_id ? String(row.payload.batch_id):null;
+		if(key&&seen.has(key))continue;if(key)seen.add(key);
+		const unit=key?groups.get(key)!:[row];
+		if(current.length&&current.length+unit.length>CHUNK_SIZE){chunks.push(current);current=[];}
+		current.push(...unit);
+		if(current.length>=CHUNK_SIZE){chunks.push(current);current=[];}
+	}
+	if(current.length)chunks.push(current);
+	return chunks;
+}
+
+export async function reviewWithdrawalBatch(batchId:string, ids:string[], discard=false):Promise<boolean>{
+	const farm=get(currentFarm);
+	if(!farm||farm.role!=='admin')throw new Error('Tu rol no permite revisar esta lista.');
+	if(get(syncing)||get(sessionChanging))throw new Error('Esperá a que termine la sincronización antes de revisar la lista.');
+	sessionChanging.set(true);
+	try{
+		const {records}=await withdrawalBatchReceipt(farm.id,batchId);
+		const serverIds=new Set(records.map((r)=>String(r.id)));
+		if(records.length&&(records.length!==records[0].batch_size||ids.some((id)=>!serverIds.has(id))))throw new Error('La confirmación de esta lista no está completa. Conservamos sus pendientes para revisarla.');
+		if(!records.length&&!discard)return false;
+		await db.transaction('rw',[db.outbox,db.agreement_withdrawals],async()=>{
+			if(get(currentFarm)?.id!==farm.id)throw new Error('La finca cambió.');
+			const old=(await db.outbox.toArray()).filter((r)=>r.collection==='agreement_withdrawals'&&(r.payload.batch_id===batchId||serverIds.has(r.record_id)));
+			if(records.length)await db.agreement_withdrawals.bulkPut(records as never[]);
+			else await db.agreement_withdrawals.bulkDelete(old.map((r)=>r.record_id));
+			await db.outbox.bulkDelete(old.map((r)=>r.id!));
+		});
+		await refreshPendingCount();return records.length>0;
+	}finally{sessionChanging.set(false);}
 }
 
 export async function syncNow(): Promise<{ pushed: number; warnings: string[] }> {
@@ -135,8 +185,8 @@ export async function syncNow(): Promise<{ pushed: number; warnings: string[] }>
 		if (reset) sessionNotice.set('La finca se reinició. Se eliminaron de este dispositivo los registros anteriores y sus pendientes. Ya podés ingresar los datos reales.');
 		const pending = await db.outbox.orderBy('id').toArray();
 		if (pending.some((r)=>r.collection==='agreement_withdrawals'||(r.collection==='pasture_payments'&&r.payload.cycle_start)) && !state.features?.includes('agreement-withdrawals-v1')) throw new Error('El servidor todavía se está actualizando para recibir retiros y pagos por ciclos. Tus pendientes se conservan; volvé a sincronizar en unos minutos.');
-		for (let start = 0; start < pending.length; start += CHUNK_SIZE) {
-			const chunk = pending.slice(start, start + CHUNK_SIZE);
+		if(pending.some((r)=>r.collection==='agreement_withdrawals'&&r.payload.batch_id)&&!state.features?.includes('agreement-withdrawal-batches-v1'))throw new Error('El servidor se está actualizando para confirmar listas completas. Tus pendientes se conservan.');
+		for (const chunk of uploadChunks(pending)) {
 			const collections: Record<string, Record<string, unknown>[]> = {};
 			const latest = new Map(chunk.map((entry) => [`${entry.collection}:${entry.record_id}`, entry]));
 			for (const entry of latest.values()) {
@@ -163,6 +213,8 @@ export async function syncNow(): Promise<{ pushed: number; warnings: string[] }>
 					}
 				}
 			}
+			const confirmedWithdrawals=new Set((results.agreement_withdrawals??[]).map((r)=>r.id));
+			for(const row of chunk)if(row.collection==='agreement_withdrawals'&&row.payload.batch_id&&!confirmedWithdrawals.has(row.record_id))throw new Error('No llegó la confirmación completa de la lista. Se conservan todos sus pendientes.');
 			await db.transaction('rw', [db.outbox, ...PULL_TABLES.map((t) => db[t])], async () => {
 				// Only acknowledge the outbox entries actually sent in this request.
 				const acknowledged = chunk.filter((entry) => confirmedIds.has(entry.record_id));

@@ -106,7 +106,7 @@ class SyncStateView(APIView):
 
     def get(self, request):
         farm = request.farm_membership.farm
-        return Response({'data_version': farm.data_version, 'farm_name': farm.name, 'features': ['agreement-withdrawals-v1']})
+        return Response({'data_version': farm.data_version, 'farm_name': farm.name, 'features': ['agreement-withdrawals-v1', 'agreement-withdrawal-batches-v1']})
 
 
 class SyncPullView(APIView):
@@ -209,7 +209,8 @@ class SyncBatchView(APIView):
                     )
                 for name, (model, serializer_class, records) in authorized.items():
                     if model is AgreementWithdrawal:
-                        from apps.livestock.withdrawals import apply_withdrawal
+                        from apps.livestock.withdrawals import apply_withdrawal, validate_withdrawal_batches
+                        validate_withdrawal_batches(records, farm_id)
                         entries = []
                         withdrawal_versions = {}
                         for record in records:

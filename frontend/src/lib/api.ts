@@ -147,3 +147,8 @@ export async function financialReceipt(farmId: string, collection: 'sales' | 'sa
 	const response = await request(`/api/sales/receipt?${params}`);
 	return response.json();
 }
+
+export async function withdrawalBatchReceipt(farmId: string, batchId: string): Promise<{records: Record<string,unknown>[]}> {
+	const params=new URLSearchParams({farm:farmId,collection:'agreement_withdrawals',batch_id:batchId});
+	return (await request(`/api/sales/receipt?${params}`)).json();
+}
