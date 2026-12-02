@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import { Plus, Trash2 } from 'lucide-svelte';
 	import { db, type Animal, type AnimalAgreement, type Weighing } from '$lib/db';
-	import { agreementKinds, agreementSettlement, moneyLabel, validateAgreement } from '$lib/agreements';
+	import { agreementKinds, agreementSettlement, moneyLabel, validateAgreement, animalInStay } from '$lib/agreements';
 	import { farmDate } from '$lib/dates';
 	import { errorMessage } from '$lib/forms';
 	import { enqueue } from '$lib/sync';
@@ -22,8 +22,8 @@
 		if (signature !== lastFinancialSignature) { draft.accept_loss = false; lastFinancialSignature = signature; }
 	});
 	const canEdit = $derived($currentFarm?.role === 'admin');
-	const locked = $derived(draft.status === 'settled' || !!draft.sale_receipts?.length);
-	const unavailable = $derived(new Set(others.filter((a) => a.id !== draft.id && a.status === 'active').flatMap((a) => a.animals.map((r) => r.animal))));
+	const locked = $derived(draft.status === 'settled' || !!draft.sale_receipts?.length || !!draft.withdrawals?.length);
+	const unavailable = $derived(new Set(others.filter((a) => a.id !== draft.id).flatMap((a) => a.animals.filter((r) => animalInStay(a, r.animal)).map((r) => r.animal))));
 	const choices = $derived(animals.filter((a) => a.status === 'active' && !unavailable.has(a.id) && !draft.animals.some((r) => r.animal === a.id) && `${a.tag} ${a.name}`.toLowerCase().includes(query.trim().toLowerCase())).sort((a,b) => a.tag.localeCompare(b.tag,'es',{numeric:true})).slice(0,20));
 	const preview = $derived.by(() => {
 		if (!draft.animals.length) return null;
@@ -66,6 +66,8 @@
 		saving = true; error = '';
 		try {
 			const data = validateAgreement($state.snapshot(draft), settle);
+			const original=others.find((a)=>a.id===draft.id);
+			if(original?.pasture_costs?.length && original.start_date!==data.start_date) throw new Error('La fecha de entrega queda protegida tras el primer pago para conservar sus ciclos.');
 			if ((await db.outbox.toArray()).some((r) => r.collection === 'pasture_payments' && r.payload.agreement === draft.id)) throw new Error('Sincronizá las mensualidades pendientes antes de editar o liquidar el acuerdo.');
 			if (others.some((a) => a.id !== draft.id && a.status === 'active' && a.animals.some((r) => data.animals.some((row) => row.animal === r.animal)))) throw new Error('Hay un animal asignado a otro acuerdo en curso.');
 			await enqueue('agreements', { ...data });
@@ -106,7 +108,7 @@
 				<div class="max-h-60 overflow-y-auto rounded-xl border"><ul class="divide-y">{#each choices as animal}<li><button type="button" class="flex min-h-12 w-full items-center justify-between gap-3 p-3 text-left text-sm" onclick={() => addAnimal(animal)}><span>{animal.tag} · {animal.name || 'Sin nombre'}</span><Plus class="h-4 w-4 shrink-0" /></button></li>{:else}<li class="p-4 text-sm text-[#819174]">No hay coincidencias disponibles. Se excluyen animales inactivos y los que están en otro acuerdo en curso.</li>{/each}</ul></div>
 				{#each draft.animals as row (row.animal)}
 					<div class="form-section">
-						<div class="flex items-center justify-between gap-3"><h3 class="text-sm font-semibold">{row.tag} · {row.name || 'Sin nombre'}</h3><button type="button" aria-label="Quitar {row.tag}" class="p-2 text-red-700" onclick={() => { if (draft.expenses.some((e) => e.animal === row.animal)) error = 'Reasigná o quitá sus gastos antes de retirar el animal.'; else draft.animals = draft.animals.filter((a) => a.animal !== row.animal); }}><Trash2 class="h-4 w-4" /></button></div>
+						<div class="flex items-center justify-between gap-3"><h3 class="text-sm font-semibold">{row.tag} · {row.name || 'Sin nombre'}</h3>{#if edit}<a class="back-link mb-0" href="/agreements/{draft.id}#retiros">Retirar con historial</a>{:else}<button type="button" aria-label="Quitar {row.tag}" class="p-2 text-red-700" onclick={() => { if (draft.expenses.some((e) => e.animal === row.animal)) error = 'Reasigná o quitá sus gastos antes de retirar el animal.'; else draft.animals = draft.animals.filter((a) => a.animal !== row.animal); }}><Trash2 class="h-4 w-4" /></button>{/if}</div>
 						{#if draft.kind !== 'pasture'}<div class="form-grid">
 							{#if draft.kind === 'weight_gain'}<label class="field-label">Peso de entrega (kg) *<input class="field" inputmode="decimal" bind:value={row.initial_weight} required /><button class="back-link mb-0" type="button" onclick={() => useWeight(row.animal,false)}>Usar último pesaje anterior a la entrega</button></label>{/if}
 							<label class="field-label">Peso final (kg){settle ? ' *' : ''}<input class="field" inputmode="decimal" bind:value={row.final_weight} required={settle} /><button class="back-link mb-0" type="button" onclick={() => useWeight(row.animal,true)}>Usar último pesaje del periodo</button></label>

@@ -120,6 +120,7 @@ export interface OutboxRecord {
 		| 'lots'
 		| 'agreements'
 		| 'pasture_payments'
+		| 'agreement_withdrawals'
 		| 'sales'
 		| 'sale_payments'
 		| 'sale_expenses'
@@ -170,6 +171,7 @@ export interface AgreementSettlement {
 	owner_part?: string; partner_part?: string; owner_total?: string; partner_total?: string;
 }
 export interface AnimalAgreement {
+	withdrawals?: AgreementWithdrawal[];
 	pasture_costs?: AgreementExpense[];
 	id: string; farm: string; title: string; owner_name: string; partner_name: string; external_farm: string;
 	kind: 'weight_gain' | 'sale' | 'offspring' | 'pasture'; currency: 'NIO' | 'USD'; owner_share: string;
@@ -200,9 +202,33 @@ export interface SaleExpense {
  paid_by: 'owner' | 'partner'; created_at?: string; updated_at?: string; accept_loss?: boolean;
 }
 export interface PasturePayment {
+	cycle_start?: string | null;
 	id: string; farm: string; agreement: string; period: string; date: string; price_per_animal: string;
-	animal_ids?: string[]; animals?: { animal: string; tag: string; name: string }[];
+	animal_ids?: string[]; animals?: { animal: string; tag: string; name: string; amount?: string; billing?: Omit<RentCycle, 'paid' | 'balance'> }[];
 	total?: string; currency?: 'NIO' | 'USD'; recipient?: string; notes: string; updated_at?: string;
+}
+
+export interface RentCycle {
+	start: string; end: string; days: number; partial: boolean;
+	amount: string; paid: string; balance: string;
+}
+export interface RentStatement {
+	entry_date: string; exit_date: string; stay_days: number;
+	monthly_rate: string; total: string; paid: string; balance: string; cycles: RentCycle[];
+}
+export interface AgreementWithdrawal {
+	id: string; farm: string; agreement: string; animal: string; date: string; reason: string;
+	destination: string; notes: string; animal_version: string; agreement_version: string;
+	final_weight: string | null; price_per_kg: string | null; monthly_rate: string | null;
+	accept_loss?: boolean; updated_at?: string;
+	result?: {
+		entry_date: string; exit_date: string; stay_days: number; external_farm: string;
+		partner_name: string; destination_farm: string; destination_paddock: string;
+		kind: AnimalAgreement['kind']; currency: 'NIO' | 'USD'; owner_share: string;
+		movement: string; allocated_expenses: AgreementExpense[]; settlement?: AgreementSettlement;
+		rent_at_withdrawal?: RentStatement;
+	};
+	rent_statement?: RentStatement | null;
 }
 
 export interface CalvingCalf {
@@ -226,6 +252,7 @@ export interface SalePayment {
 }
 
 class GanaderiaDB extends Dexie {
+	agreement_withdrawals!: EntityTable<AgreementWithdrawal, 'id'>;
 	calvings!: EntityTable<CalvingRecord, 'id'>;
 	pasture_payments!: EntityTable<PasturePayment, 'id'>;
 	paddock_movements!: EntityTable<PaddockMovement, 'id'>;
@@ -273,6 +300,7 @@ class GanaderiaDB extends Dexie {
 		this.version(7).stores({ paddock_movements: 'id, farm, date, destination, lot, updated_at' });
 		this.version(8).stores({ pasture_payments: 'id, farm, agreement, period, date, updated_at' });
 		this.version(9).stores({ calvings: 'id, farm, mother, date, updated_at' });
+		this.version(10).stores({ agreement_withdrawals: 'id, farm, agreement, animal, date, updated_at' });
 	}
 }
 

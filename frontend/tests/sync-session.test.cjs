@@ -54,7 +54,7 @@ function setup(globals = {}) {
     availableFarms: store([])
   };
   const db = {};
-  const names = ['owners', 'brands', 'paddocks', 'paddock_movements', 'calvings', 'pasture_payments', 'lots', 'animals', 'agreements', 'sales', 'sale_payments', 'sale_expenses', 'weighings', 'milkings', 'daily_milk',
+  const names = ['agreement_withdrawals', 'owners', 'brands', 'paddocks', 'paddock_movements', 'calvings', 'pasture_payments', 'lots', 'animals', 'agreements', 'sales', 'sale_payments', 'sale_expenses', 'weighings', 'milkings', 'daily_milk',
     'reproductive_events', 'health_events', 'outbox', 'sync_meta'];
   for (const name of names) db[name] = table(name === 'sync_meta' ? 'key' : 'id');
   db.tables = names.map((name) => db[name]);
@@ -124,7 +124,7 @@ test('monthly rent form saves real Svelte reactive animal selections without clo
   assert.ok(handler, 'Monthly rent submit handler must exist');
   const code = ts.transpileModule(`
     const { agreement, selected, payments, id, period, date, price, notes,
-      validatePasturePayment, enqueue, farmDate, $state } = context;
+      validatePasturePayment, cycleDate, enqueue, farmDate, $state } = context;
     const $currentFarm = { role: 'admin' };
     const eligible = agreement.animals;
     const pendingAgreement = false, editing = false;
@@ -136,9 +136,9 @@ test('monthly rent form saves real Svelte reactive animal selections without clo
   const submit = new Function('context', code);
   const result = await submit({
     agreement, selected, payments: proxy([]), id: draft.id, period: draft.period.slice(0, 7),
-    date: draft.date, price: draft.price_per_animal, notes: draft.notes,
+    date: '2026-11-10', price: draft.price_per_animal, notes: draft.notes,
     validatePasturePayment: helper.validatePasturePayment,
-    enqueue: sync.enqueue, farmDate: () => '2026-10-17', $state: { snapshot }
+    cycleDate: helper.cycleDate, enqueue: sync.enqueue, farmDate: () => '2026-11-17', $state: { snapshot }
   });
 
   assert.equal(result.error, '');
@@ -179,6 +179,92 @@ test('rental costs enter the agreement and sale calculation exactly once includi
 test('rent eligibility preserves the month of exit and excludes animals that left before it', () => {
   const {helper,agreement}=pastureFixture();agreement.sale_receipts=[{date:'2026-09-30',animals:['a0']},{date:'2026-10-04',animals:['a1']}];
   const rows=helper.eligibleRentAnimals(agreement,[],'2026-10');assert.equal(rows.length,14);assert.ok(rows.some(a=>a.animal==='a1'));assert.ok(!rows.some(a=>a.animal==='a0'));
+});
+
+test('rental anniversary ledger deducts paid cycles before charging five final days', () => {
+  const {helper,agreement}=pastureFixture();agreement.start_date='2026-10-10';
+  const payment={id:'paid',agreement:agreement.id,period:'2026-10-01',date:'2026-11-10',price_per_animal:'300.00',animal_ids:['a0']};
+  const statement=helper.rentStatement(agreement,'a0','2026-11-15','300',[payment]);
+  assert.equal(statement.total,'350.00');assert.equal(statement.paid,'300.00');assert.equal(statement.balance,'50.00');
+  assert.equal(statement.cycles[0].start,'2026-10-10');assert.equal(statement.cycles[0].end,'2026-11-10');assert.equal(statement.cycles[1].days,5);
+  const unpaid=helper.rentStatement(agreement,'a0','2026-11-15','300',[]);
+  assert.equal(unpaid.balance,'350.00');assert.equal(unpaid.stay_days,36);
+  assert.deepEqual(payment,{id:'paid',agreement:agreement.id,period:'2026-10-01',date:'2026-11-10',price_per_animal:'300.00',animal_ids:['a0']});
+});
+
+test('anniversary cycles clamp month ends without drifting and full months have no extra day', () => {
+  const {helper,agreement}=pastureFixture();agreement.start_date='2026-01-31';
+  assert.equal(helper.nextCycle(agreement.start_date,'2026-01-31'),'2026-02-28');
+  assert.equal(helper.nextCycle(agreement.start_date,'2026-02-28'),'2026-03-31');
+  assert.equal(helper.cycleDate('2024-01-31','2024-02'),'2024-02-29');
+  assert.equal(helper.rentStatement(agreement,'a0','2026-03-03','300',[]).total,'330.00');
+  assert.equal(helper.rentStatement(agreement,'a0','2026-02-28','300',[]).total,'300.00');
+  assert.equal(helper.rentCycles(agreement,'2026-02-27').length,0);
+  assert.equal(helper.rentCycles(agreement,'2026-02-28').length,1);
+});
+
+test('new anniversary payments are due at completion and final fractions use the withdrawal tariff', () => {
+  const {helper,agreement,draft}=pastureFixture();agreement.start_date='2026-10-10';
+  const payment={...draft,animal_ids:['a0'],price_per_animal:'300',cycle_start:'2026-10-10',date:'2026-11-09'};
+  assert.throws(()=>helper.validatePasturePayment(payment,agreement,[],'2026-12-01'),/cumplir/);
+  assert.equal(helper.validatePasturePayment({...payment,date:'2026-11-10'},agreement,[],'2026-12-01').total,'300.00');
+  agreement.withdrawals=[{animal:'a0',date:'2026-11-15',monthly_rate:'300.00'}];
+  const final={...payment,period:'2026-11-01',cycle_start:'2026-11-10',date:'2026-11-15'};
+  const paid=helper.validatePasturePayment(final,agreement,[],'2026-12-01');
+  assert.equal(paid.total,'50.00');assert.equal(paid.animals[0].billing.days,5);assert.equal(paid.animals[0].amount,'50.00');
+  assert.throws(()=>helper.validatePasturePayment({...final,price_per_animal:'200'},agreement,[],'2026-12-01'),/mensualidad confirmada/);
+  assert.ok(!helper.eligibleRentAnimals(agreement,[],'2026-12').some(r=>r.animal==='a0'));
+});
+
+function withdrawalFixture() {
+  const {helper:pasture,agreements,agreement}=pastureFixture();
+  const forms=load('forms',{}),dates=load('dates',{});
+  const sales=load('sales',{'./agreements':agreements,'./forms':forms,'./dates':dates});
+  const withdrawals=load('withdrawals',{'./agreements':agreements,'./forms':forms,'./sales':sales,'./pasture':pasture});
+  agreement.updated_at='2026-10-01T00:00:00Z';agreement.kind='weight_gain';agreement.status='active';
+  for(const row of agreement.animals)row.initial_weight='180.00';
+  const animal={id:'a0',farm:agreement.farm,status:'active',updated_at:'2026-10-01T00:00:00Z',paddock:'old',paddock_since:'2026-09-01'};
+  const draft={id:'return',farm:agreement.farm,agreement:agreement.id,animal:animal.id,date:'2026-11-15',destination:'home',reason:'Regreso',notes:'',animal_version:animal.updated_at,agreement_version:agreement.updated_at,final_weight:'280',price_per_kg:'100',monthly_rate:null};
+  return {withdrawals,agreements,agreement,animal,draft};
+}
+
+test('individual withdrawal previews settlement and validates dates versions and explicit losses', () => {
+  const {withdrawals,agreement,animal,draft}=withdrawalFixture();
+  const original=structuredClone(agreement);
+  const data=withdrawals.validateWithdrawal(draft,agreement,animal,[],'2026-12-01');
+  assert.equal(data.final_weight,'280.00');assert.equal(data.price_per_kg,'100.00');
+  assert.equal(withdrawals.withdrawalPreview(data,agreement,[]).settlement.partner_total,'5000.00');
+  assert.deepEqual(agreement,original);
+  for(const patch of [{destination:''},{reason:''},{date:'2026-08-01'},{animal_version:'stale'},{agreement_version:'stale'},{final_weight:null},{final_weight:'1'}])assert.throws(()=>withdrawals.validateWithdrawal({...draft,...patch},agreement,animal,[],'2026-12-01'));
+  assert.equal(withdrawals.validateWithdrawal({...draft,final_weight:'1',accept_loss:true},agreement,animal,[],'2026-12-01').accept_loss,true);
+  agreement.withdrawals=[{...data}];
+  assert.equal(withdrawalFixture().agreements.animalInStay(agreement,animal.id),false);
+  assert.equal(agreement.animals.length,15);
+  assert.throws(()=>withdrawals.validateWithdrawal(draft,agreement,animal,[],'2026-12-01'));
+});
+
+test('offline withdrawal is admin only and changes no animal location until authoritative confirmation', async () => {
+  const {sync,db,api,stores}=setup();const {withdrawals,agreement,animal,draft}=withdrawalFixture();
+  await db.animals.put(animal);await db.agreements.put(agreement);
+  const data=withdrawals.validateWithdrawal(draft,agreement,animal,[],'2026-12-01');
+  stores.currentFarm.value.role='technician';await assert.rejects(sync.enqueue('agreement_withdrawals',data),/rol/);
+  stores.currentFarm.value.role='admin';await sync.enqueue('agreement_withdrawals',data);
+  assert.equal((await db.animals.get(animal.id)).paddock,'old');assert.equal((await db.agreements.get(agreement.id)).animals.length,15);
+  api.syncState=async()=>{throw new TypeError('Offline');};await sync.syncNow();assert.equal(await db.outbox.count(),1);
+  api.financialReceipt=async()=>({record:{...data,result:{movement:'server-confirmed'}}});
+  assert.equal(await sync.reviewFinancialPending('agreement_withdrawals',data.id),true);
+  assert.equal(await db.outbox.count(),0);assert.equal((await db.agreement_withdrawals.get(data.id)).result.movement,'server-confirmed');
+});
+
+test('withdrawal upload waits for compatible server and recovers acknowledgement without replaying location', async()=>{
+  const {sync,db,api,stores}=setup();const {withdrawals,agreement,animal,draft}=withdrawalFixture();
+  const data=withdrawals.validateWithdrawal(draft,agreement,animal,[],'2026-12-01');
+  await db.animals.put(animal);await sync.enqueue('agreement_withdrawals',data);
+  let uploads=0;api.pushBatch=async()=>{uploads++;return {agreement_withdrawals:[{id:data.id}]};};
+  await sync.syncNow();assert.equal(uploads,0);assert.equal(await db.outbox.count(),1);assert.match(stores.syncError.value,/actualizando/);
+  api.syncState=async()=>({data_version:0,farm_name:'A',features:['agreement-withdrawals-v1']});
+  api.pull=async()=>({agreement_withdrawals:[{...data,result:{movement:'confirmed'}}],animals:[{...animal,paddock:'home'}],sync_cursor:'2026-12-01T00:00:00Z'});
+  await sync.syncNow();assert.equal(uploads,1);assert.equal(await db.outbox.count(),0);assert.equal((await db.animals.get(animal.id)).paddock,'home');
 });
 
 test('rental payments require admin and remain recoverable after losing the confirmation', async () => {
@@ -314,10 +400,10 @@ test('new sync ignores the old device cursor and saves the server cursor', async
 
 test('failed download leaves the previous cursor intact', async () => {
   const { sync, db, api } = setup();
-  await db.sync_meta.put({ key: 'last_pull_server_at_v11', value: 'previous' });
+  await db.sync_meta.put({ key: 'last_pull_server_at_v12', value: 'previous' });
   api.pull = async () => { throw new TypeError('offline'); };
   await sync.syncNow();
-  assert.equal((await db.sync_meta.get('last_pull_server_at_v11')).value, 'previous');
+  assert.equal((await db.sync_meta.get('last_pull_server_at_v12')).value, 'previous');
 });
 
 test('pending merged milking is retained for the next upload', async () => {
@@ -486,7 +572,7 @@ test('a temporary API failure does not permanently lock out manual or automatic 
 test('server reset clears stale records and pending uploads before any push', async () => {
   const { sync, db, api, stores } = setup();
   await sync.enqueue('animals', { id: 'old-test' });
-  await db.sync_meta.put({ key: 'last_pull_server_at_v11', value: 'old-cursor' });
+  await db.sync_meta.put({ key: 'last_pull_server_at_v12', value: 'old-cursor' });
   api.syncState = async () => ({ data_version: 1, farm_name: 'Finca La Bendición' });
   let pushed = false;
   api.pushBatch = async () => { pushed = true; return {}; };

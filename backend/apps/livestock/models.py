@@ -232,6 +232,7 @@ class PasturePayment(TimeStampedModel):
     period = models.DateField()
     date = models.DateField()
     price_per_animal = models.DecimalField(max_digits=12, decimal_places=2)
+    cycle_start = models.DateField(null=True, blank=True)
     animals = models.JSONField(default=list)
     total = models.DecimalField(max_digits=18, decimal_places=2, editable=False)
     currency = models.CharField(max_length=3, editable=False)
@@ -240,6 +241,26 @@ class PasturePayment(TimeStampedModel):
 
     class Meta:
         indexes = [models.Index(fields=['farm', 'updated_at']), models.Index(fields=['agreement', 'period'])]
+
+
+class AgreementWithdrawal(TimeStampedModel):
+    farm = models.ForeignKey(Farm, on_delete=models.CASCADE)
+    agreement = models.ForeignKey(AnimalAgreement, on_delete=models.PROTECT, related_name='withdrawals')
+    animal = models.ForeignKey(Animal, on_delete=models.PROTECT, related_name='agreement_withdrawals')
+    date = models.DateField()
+    reason = models.CharField(max_length=200)
+    destination = models.ForeignKey(Paddock, on_delete=models.PROTECT)
+    notes = models.CharField(max_length=500, blank=True)
+    animal_version = models.CharField(max_length=50)
+    agreement_version = models.CharField(max_length=50)
+    final_weight = models.DecimalField(max_digits=7, decimal_places=2, null=True, blank=True)
+    price_per_kg = models.DecimalField(max_digits=9, decimal_places=2, null=True, blank=True)
+    monthly_rate = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    result = models.JSONField(default=dict, editable=False)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['agreement', 'animal'], name='uniq_withdrawal_agreement_animal')]
+        indexes = [models.Index(fields=['farm', 'updated_at'])]
 
 
 class AnimalSale(TimeStampedModel):

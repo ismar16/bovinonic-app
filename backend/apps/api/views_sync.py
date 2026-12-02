@@ -9,7 +9,7 @@ from rest_framework.views import APIView
 
 from apps.core.models import Farm, FarmMembership
 from apps.health.models import HealthEvent
-from apps.livestock.models import Animal, AnimalLot, AnimalAgreement, AnimalSale, SalePayment, SaleExpense, Brand, Owner, Paddock, PaddockMovement, PasturePayment
+from apps.livestock.models import Animal, AnimalLot, AnimalAgreement, AnimalSale, SalePayment, SaleExpense, Brand, Owner, Paddock, PaddockMovement, PasturePayment, AgreementWithdrawal
 from apps.livestock.sales import apply_sale, refresh_sale_agreements
 from apps.production.models import Milking, Weighing, DailyMilkProduction
 from apps.reproduction.models import (
@@ -38,9 +38,11 @@ from .serializers import (
     ReproductiveEventSerializer,
     WeighingSerializer,
     CalvingRecordSerializer,
+    AgreementWithdrawalSerializer,
 )
 
 PULL_COLLECTIONS = {
+    'agreement_withdrawals': (AgreementWithdrawal, AgreementWithdrawalSerializer),
     'calvings': (CalvingRecord, CalvingRecordSerializer),
     'pasture_payments': (PasturePayment, PasturePaymentSerializer),
     'paddock_movements': (PaddockMovement, PaddockMovementSerializer),
@@ -86,6 +88,7 @@ WRITE_COLLECTIONS = {
     'paddock_movements': (PaddockMovement, PaddockMovementSerializer, FarmMembership.Role.TECHNICIAN),
     'pasture_payments': (PasturePayment, PasturePaymentSerializer, FarmMembership.Role.ADMIN),
     'calvings': (CalvingRecord, CalvingRecordSerializer, FarmMembership.Role.TECHNICIAN),
+    'agreement_withdrawals': (AgreementWithdrawal, AgreementWithdrawalSerializer, FarmMembership.Role.ADMIN),
 }
 
 EVENT_MODELS = (Weighing, Milking, ReproductiveEvent, HealthEvent)
@@ -103,7 +106,7 @@ class SyncStateView(APIView):
 
     def get(self, request):
         farm = request.farm_membership.farm
-        return Response({'data_version': farm.data_version, 'farm_name': farm.name})
+        return Response({'data_version': farm.data_version, 'farm_name': farm.name, 'features': ['agreement-withdrawals-v1']})
 
 
 class SyncPullView(APIView):
@@ -127,10 +130,14 @@ class SyncPullView(APIView):
 
         payload = {}
         for name, (model, serializer_class) in PULL_COLLECTIONS.items():
-            if name in ('agreements', 'sales', 'sale_payments', 'sale_expenses', 'pasture_payments') and request.farm_membership.role != FarmMembership.Role.ADMIN:
+            if name in ('agreements', 'sales', 'sale_payments', 'sale_expenses', 'pasture_payments', 'agreement_withdrawals') and request.farm_membership.role != FarmMembership.Role.ADMIN:
                 payload[name] = []
                 continue
             queryset = model.objects.filter(farm_id=farm_id)
+            if model is AnimalAgreement:
+                queryset = queryset.prefetch_related('withdrawals', 'pasture_payments')
+            elif model is AgreementWithdrawal:
+                queryset = queryset.select_related('agreement').prefetch_related('agreement__pasture_payments')
             if since:
                 queryset = queryset.filter(updated_at__gt=since)
             payload[name] = serializer_class(queryset, many=True).data
@@ -201,6 +208,25 @@ class SyncBatchView(APIView):
                         status=status.HTTP_409_CONFLICT,
                     )
                 for name, (model, serializer_class, records) in authorized.items():
+                    if model is AgreementWithdrawal:
+                        from apps.livestock.withdrawals import apply_withdrawal
+                        entries = []
+                        withdrawal_versions = {}
+                        for record in records:
+                            record_id = record.get('id')
+                            data = {k: v for k, v in record.items() if k != 'id'}
+                            data['farm'] = str(farm_id)
+                            serializer = serializer_class(data=data, context={'farm_id': farm_id, 'record_id': record_id, 'withdrawal_versions': withdrawal_versions})
+                            if not serializer.is_valid():
+                                errors[name] = [{'id': record_id, 'error': serializer.errors}]
+                                raise ValueError('Revisá el retiro y la liquidación del animal.')
+                            existing = AgreementWithdrawal.objects.filter(pk=record_id).first()
+                            if not existing:
+                                obj = AgreementWithdrawal.objects.create(id=record_id, **serializer.validated_data)
+                                apply_withdrawal(obj)
+                            entries.append({'id': str(record_id), 'status': 'updated' if existing else 'created'})
+                        results[name] = entries
+                        continue
                     if model is CalvingRecord:
                         from apps.reproduction.calvings import apply_calving
                         entries=[]
@@ -441,7 +467,7 @@ class SyncBatchView(APIView):
                         )
 
                     results[name] = entries
-                if any(name in authorized for name in ('agreements','sales','weighings')):
+                if any(name in authorized for name in ('agreements','sales','weighings','agreement_withdrawals')):
                     from apps.production.linked_weights import reconcile_weights
                     reconcile_weights(farm_id)
         except ValueError as exc:

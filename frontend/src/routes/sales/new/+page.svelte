@@ -8,7 +8,7 @@
 	import { enqueue, reviewFinancialPending } from '$lib/sync';
 	import { farmDate } from '$lib/dates';
 	import { errorMessage } from '$lib/forms';
-	import { moneyLabel } from '$lib/agreements';
+	import { moneyLabel, animalInStay } from '$lib/agreements';
 	import { saleLinePreview, validateSale } from '$lib/sales';
 	import PageHeader from '$lib/components/PageHeader.svelte';
 	import Notice from '$lib/components/Notice.svelte';
@@ -19,7 +19,7 @@
 	let editingPending = $state(false);
 	let weightMessages = $state<Record<string,string>>({});
 	const choices = $derived(animals.filter((a) => a.status === 'active' && !unavailable.includes(a.id) && !draft.lines.some((l) => l.animal === a.id) && `${a.tag} ${a.name}`.toLowerCase().includes(query.toLowerCase())).slice(0, 20));
-	function agreementFor(id: string) { return agreements.find((a) => a.status === 'active' && a.animals.some((r) => r.animal === id)); }
+	function agreementFor(id: string) { return agreements.find((a) => animalInStay(a, id)); }
 	function preview(line: AnimalSale['lines'][number]) { try { return saleLinePreview(line, agreementFor(line.animal)); } catch { return null; } }
 	const total = $derived(draft.lines.reduce((sum, line) => sum + Number(preview(line)?.value ?? 0), 0).toFixed(2));
 	let previous = '';
@@ -59,6 +59,7 @@
 		event.preventDefault(); if (saving || $currentFarm?.role !== 'admin') return; saving = true; error = '';
 		try {
 			if (editingPending && await reviewFinancialPending('sales',draft.id)) { await goto(`/sales/${draft.id}`); return; }
+			if ((await db.outbox.toArray()).some((r)=>r.collection==='agreement_withdrawals'&&draft.lines.some((line)=>line.animal===r.payload.animal))) throw new Error('Sincronizá el retiro pendiente de estos animales antes de venderlos.');
 			if ((await db.outbox.toArray()).some((r) => r.collection === 'animals' || r.collection === 'agreements')) throw new Error('Sincronizá los cambios pendientes del hato y acuerdos antes de registrar la venta.');
 			const latestSales = await db.sales.where('farm').equals(draft.farm).toArray();
 			if (latestSales.some((s) => s.id !== draft.id && s.lines.some((r) => draft.lines.some((l) => l.animal === r.animal)))) throw new Error('Uno de estos animales ya tiene una venta. Revisá el historial.');

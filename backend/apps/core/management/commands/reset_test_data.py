@@ -12,6 +12,7 @@ from apps.core.models import Farm, FarmMembership
 
 
 LABELS = (
+    'livestock.AgreementWithdrawal', 'livestock.PasturePayment', 'reproduction.CalvingRecord', 'livestock.PaddockMovement',
     'livestock.SaleExpense', 'livestock.SalePayment', 'livestock.AnimalSale',
     'livestock.AnimalAgreement',
     'health.HealthEvent', 'reproduction.ReproductiveEvent',

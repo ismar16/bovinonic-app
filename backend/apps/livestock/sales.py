@@ -36,6 +36,8 @@ def normalize_sale(attrs, farm_id, existing=None, accept_loss=False):
         raise ValueError('Seleccioná entre 1 y 200 animales para vender.')
     lines, seen = [], set()
     active = list(AnimalAgreement.objects.filter(farm_id=farm_id, status='active'))
+    from .stays import present_ids
+    active_members = {agreement.id: present_ids(agreement) for agreement in active}
     prior = {r['animal']: r for r in existing.lines} if existing else {}
     for raw in raw_lines:
         if not isinstance(raw, dict):
@@ -77,7 +79,7 @@ def normalize_sale(attrs, farm_id, existing=None, accept_loss=False):
             continue
         if any(aid == r['animal'] for sale in AnimalSale.objects.filter(farm_id=farm_id) for r in sale.lines):
             raise ValueError(f'{animal.tag}: ya existe una venta para este animal.')
-        agreement = next((a for a in active if any(r['animal'] == aid for r in a.animals)), None)
+        agreement = next((a for a in active if aid in active_members[a.id]), None)
         if (str(agreement.id) if agreement else None) != agreement_id:
             raise ValueError(f'{animal.tag}: su acuerdo cambió. Sincronizá y revisá la venta.')
         if agreement:
@@ -151,25 +153,32 @@ def apply_sale(sale):
 def refresh_sale_agreements(sale):
     for agreement_id in {r['agreement'] for r in sale.lines if r.get('agreement')}:
         agreement = AnimalAgreement.objects.get(pk=agreement_id, farm_id=sale.farm_id)
-        receipts = [line for record in AnimalSale.objects.filter(farm_id=sale.farm_id).order_by('date', 'id') for line in effective_sale_lines(record) if line.get('agreement') == agreement_id]
-        sold = {r['animal']: r for r in receipts}
-        dates = {line['animal']: record.date.isoformat() for record in AnimalSale.objects.filter(farm_id=sale.farm_id) for line in record.lines if line.get('agreement') == agreement_id}
-        agreement.animals = [{**row, **({'final_weight': sold[row['animal']]['weight_kg'], 'price_per_kg': sold[row['animal']]['price_per_kg'], 'final_date': dates[row['animal']]} if row['animal'] in sold else {})} for row in agreement.animals]
-        # Keep original rows/terms and expenses immutable once a partial sale exists.
-        # Final totals are sums of the actual receipts, preserving per-sale rounding.
-        if {r['animal'] for r in agreement.animals}.issubset({r['animal'] for r in receipts}):
-            settlements = [r['settlement'] for r in receipts]
+        refresh_agreement(agreement)
+
+
+def refresh_agreement(agreement):
+    agreement_id = str(agreement.id)
+    receipts = [line for record in AnimalSale.objects.filter(farm_id=agreement.farm_id).order_by('date', 'id') for line in effective_sale_lines(record) if line.get('agreement') == agreement_id]
+    sold = {r['animal']: r for r in receipts}
+    dates = {line['animal']: record.date.isoformat() for record in AnimalSale.objects.filter(farm_id=agreement.farm_id) for line in record.lines if line.get('agreement') == agreement_id}
+    agreement.animals = [{**row, **({'final_weight': sold[row['animal']]['weight_kg'], 'price_per_kg': sold[row['animal']]['price_per_kg'], 'final_date': dates[row['animal']]} if row['animal'] in sold else {})} for row in agreement.animals]
+    # Keep original rows/terms and expenses immutable once a partial sale exists.
+    # Final totals are sums of the actual receipts, preserving per-sale rounding.
+    returns = list(agreement.withdrawals.all())
+    finished = {r['animal'] for r in receipts} | {str(r.animal_id) for r in returns}
+    if {r['animal'] for r in agreement.animals}.issubset(finished):
+        if agreement.kind == 'pasture':
+            from .pasture import pasture_settlement
+            total = pasture_settlement(agreement)
+        else:
+            settlements = [r['settlement'] for r in receipts] + [r.result['settlement'] for r in returns]
             total = {'kind': agreement.kind}
             for key in settlements[0]:
                 if key not in ('kind', 'lines'):
                     total[key] = money(sum((Decimal(s.get(key, '0')) for s in settlements), Decimal(0)))
-            if agreement.kind != 'pasture':
-                total['lines'] = [line for s in settlements for line in s['lines']]
-            else:
-                from .pasture import pasture_settlement
-                total = pasture_settlement(agreement)
-            agreement.status = 'settled'
-            agreement.end_date = max(record.date for record in AnimalSale.objects.filter(farm_id=sale.farm_id) if any(r.get('agreement') == agreement_id for r in record.lines))
-            agreement.settlement = total
-        # Bump even on a partial sale so incremental pulls receive the receipts.
-        agreement.save()
+            total['lines'] = [line for s in settlements for line in s['lines']]
+        agreement.status = 'settled'
+        agreement.end_date = max([date.fromisoformat(day) for day in dates.values()] + [r.date for r in returns])
+        agreement.settlement = total
+    # Bump even on a partial sale so incremental pulls receive the receipts.
+    agreement.save()

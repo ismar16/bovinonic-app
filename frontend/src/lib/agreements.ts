@@ -7,6 +7,12 @@ export const agreementKinds = {
 	offspring: 'A medias · Crías (valor de venta)', pasture: 'Pasto alquilado'
 };
 
+export function animalInStay(agreement: AnimalAgreement, animal: string): boolean {
+	return agreement.status === 'active' && agreement.animals.some((row) => row.animal === animal)
+		&& !agreement.withdrawals?.some((row) => row.animal === animal)
+		&& !agreement.sale_receipts?.some((receipt) => receipt.animals.includes(animal));
+}
+
 export function units(value: string | null, minimum = 0n, maximum = 99999999999n): bigint {
 	const normalized = (value ?? '').trim().replace(',', '.');
 	if (!/^\d+(\.\d{1,2})?$/.test(normalized)) throw new Error('Completá las cantidades con hasta dos decimales.');

@@ -8,7 +8,7 @@ from rest_framework.validators import UniqueValidator
 
 from apps.core.models import Farm, FarmMembership
 from apps.health.models import HealthEvent
-from apps.livestock.models import Animal, AnimalLot, AnimalAgreement, AnimalSale, SalePayment, SaleExpense, Brand, Owner, Paddock, PaddockMovement, PasturePayment
+from apps.livestock.models import Animal, AnimalLot, AnimalAgreement, AnimalSale, SalePayment, SaleExpense, Brand, Owner, Paddock, PaddockMovement, PasturePayment, AgreementWithdrawal
 from apps.livestock.agreements import amount, calculate_settlement
 from apps.production.models import Milking, Weighing, DailyMilkProduction
 from apps.reproduction.models import ReproductiveEvent, CalvingRecord
@@ -115,6 +115,10 @@ class AnimalAgreementSerializer(FarmScopedSerializer):
     owner_share = serializers.DecimalField(max_digits=5, decimal_places=2, min_value=0, max_value=100, required=False, default=50)
     sale_receipts = serializers.SerializerMethodField()
     pasture_costs = serializers.SerializerMethodField()
+    withdrawals = serializers.SerializerMethodField()
+
+    def get_withdrawals(self, obj):
+        return AgreementWithdrawalSerializer(sorted(obj.withdrawals.all(), key=lambda r: (r.date, str(r.id))), many=True).data
 
     def get_pasture_costs(self, obj):
         from apps.livestock.pasture import pasture_expenses
@@ -129,7 +133,7 @@ class AnimalAgreementSerializer(FarmScopedSerializer):
         model = AnimalAgreement
         fields = ['id', 'farm', 'title', 'owner_name', 'partner_name', 'external_farm', 'kind',
                   'currency', 'owner_share', 'start_date', 'end_date', 'status', 'notes',
-                  'animals', 'expenses', 'settlement', 'updated_at', 'sale_receipts', 'pasture_costs']
+                  'animals', 'expenses', 'settlement', 'updated_at', 'sale_receipts', 'pasture_costs', 'withdrawals']
         read_only_fields = ['settlement', 'updated_at']
 
     def validate(self, attrs):
@@ -149,15 +153,17 @@ class AnimalAgreementSerializer(FarmScopedSerializer):
             if existing and PasturePayment.objects.filter(agreement=existing).exists():
                 if any(attrs.get(field) != getattr(existing,field) for field in ('kind','currency')):
                     raise ValueError('Este acuerdo tiene mensualidades pagadas: su modalidad y moneda quedan protegidas.')
+                if attrs['start_date'] != existing.start_date:
+                    raise ValueError('La fecha de entrega queda protegida tras el primer pago para conservar los ciclos ya registrados.')
                 for payment in existing.pasture_payments.all():
                     from calendar import monthrange
                     period_end = date(payment.period.year,payment.period.month,monthrange(payment.period.year,payment.period.month)[1])
                     if attrs['start_date'] > period_end or (attrs.get('end_date') and attrs['end_date'] < payment.period):
                         raise ValueError('Las fechas del acuerdo deben incluir los meses ya pagados.')
-            if existing and self.get_sale_receipts(existing):
+            if existing and (self.get_sale_receipts(existing) or existing.withdrawals.exists()):
                 for field, value in attrs.items():
                     if getattr(existing, field) != value:
-                        raise ValueError('Este acuerdo tiene ventas: sus condiciones y gastos originales quedan protegidos. Registrá nuevos gastos en la siguiente venta.')
+                        raise ValueError('Este acuerdo tiene ventas o retiros: sus condiciones, animales y gastos originales quedan protegidos.')
                 return {**attrs, 'settlement': existing.settlement}
             start = attrs['start_date']
             end = attrs.get('end_date')
@@ -181,6 +187,8 @@ class AnimalAgreementSerializer(FarmScopedSerializer):
             if any(not isinstance(row, dict) for row in rows):
                 raise ValueError('Los datos de animales no son válidos.')
             requested_ids = [str(UUID(str(row.get('animal', '')))) for row in rows]
+            if existing and {r['animal'] for r in existing.animals} - set(requested_ids):
+                raise ValueError('Para conservar la estadía y los pagos, usá Retirar animal en lugar de quitarlo del acuerdo.')
             animals_by_id = {str(animal.id): animal for animal in Animal.objects.filter(farm_id=farm_id, pk__in=requested_ids)}
             prior_rows = {r['animal']: r for r in existing.animals} if existing else {}
             for index, row in enumerate(rows):
@@ -244,8 +252,13 @@ class AnimalAgreementSerializer(FarmScopedSerializer):
                         raise ValueError('Un acuerdo liquidado no se puede modificar. Su liquidación se conserva como historial.')
                 return attrs
             for other in AnimalAgreement.objects.filter(farm_id=farm_id, status='active').exclude(pk=record_id):
-                if ids.intersection(r['animal'] for r in other.animals) and (not end or other.start_date <= end):
+                from apps.livestock.stays import present_ids
+                if ids.intersection(present_ids(other)) and (not end or other.start_date <= end):
                     raise ValueError(f'Hay animales incluidos en otro acuerdo en curso: {other.title}.')
+            if existing is None:
+                for withdrawal in AgreementWithdrawal.objects.filter(farm_id=farm_id, animal_id__in=ids):
+                    if start < withdrawal.date:
+                        raise ValueError('La nueva entrega no puede ser anterior al regreso del animal de otra finca.')
             return attrs
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise serializers.ValidationError({'agreement': str(exc) or 'Revisá los datos del acuerdo.'})
@@ -426,13 +439,42 @@ class FarmMembershipSerializer(serializers.ModelSerializer):
         fields = ["id", "farm", "farm_name", "role"]
 
 
+class AgreementWithdrawalSerializer(FarmScopedSerializer):
+    accept_loss = serializers.BooleanField(write_only=True, required=False, default=False)
+    rent_statement = serializers.SerializerMethodField()
+    final_weight = serializers.DecimalField(max_digits=7, decimal_places=2, min_value=Decimal('.01'), allow_null=True, required=False)
+    price_per_kg = serializers.DecimalField(max_digits=9, decimal_places=2, min_value=Decimal('.01'), allow_null=True, required=False)
+    monthly_rate = serializers.DecimalField(max_digits=12, decimal_places=2, min_value=Decimal('.01'), allow_null=True, required=False)
+
+    class Meta:
+        model = AgreementWithdrawal
+        fields = ['id', 'farm', 'agreement', 'animal', 'date', 'reason', 'destination', 'notes',
+                  'animal_version', 'agreement_version', 'final_weight', 'price_per_kg', 'monthly_rate',
+                  'result', 'rent_statement', 'accept_loss', 'updated_at']
+        read_only_fields = ['result', 'updated_at']
+        validators = []
+
+    def get_rent_statement(self, obj):
+        if obj.agreement.kind != 'pasture':
+            return None
+        from apps.livestock.pasture import withdrawal_rent_statement
+        return withdrawal_rent_statement(obj)
+
+    def validate(self, attrs):
+        from apps.livestock.withdrawals import normalize_withdrawal
+        try:
+            return normalize_withdrawal(attrs, self.context['farm_id'], self.context['record_id'], self.context.get('withdrawal_versions'))
+        except (ValueError, TypeError, KeyError) as exc:
+            raise serializers.ValidationError({'withdrawal': str(exc) or 'Revisá el retiro.'})
+
+
 class PasturePaymentSerializer(FarmScopedSerializer):
     animal_ids = serializers.ListField(child=serializers.UUIDField(), write_only=True)
     price_per_animal = serializers.DecimalField(max_digits=12,decimal_places=2,min_value=Decimal('.01'),max_value=Decimal('9999999.99'))
 
     class Meta:
         model = PasturePayment
-        fields = ['id','farm','agreement','period','date','price_per_animal','animal_ids','animals','total','currency','recipient','notes','updated_at']
+        fields = ['id','farm','agreement','period','date','price_per_animal','cycle_start','animal_ids','animals','total','currency','recipient','notes','updated_at']
         read_only_fields = ['animals','total','currency','recipient','updated_at']
 
     def validate(self, attrs):

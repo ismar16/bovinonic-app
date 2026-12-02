@@ -1,5 +1,5 @@
 import type { AnimalAgreement, AnimalSale, SaleLine, SaleExpense } from './db';
-import { agreementSettlement, decimal, rounded, units } from './agreements';
+import { agreementSettlement, animalInStay, decimal, rounded, units } from './agreements';
 import { validDate } from './forms';
 import { farmDate } from './dates';
 
@@ -78,7 +78,7 @@ export function validateSale(input: AnimalSale, agreements: AnimalAgreement[]): 
 	let total = 0n;
 	for (const line of sale.lines) {
 		line.weight_kg = decimal(units(line.weight_kg, 1n, 9999999n)); line.price_per_kg = decimal(units(line.price_per_kg, 1n, 999999999n));
-		const agreement = agreements.find((a) => a.status === 'active' && a.animals.some((r) => r.animal === line.animal));
+		const agreement = agreements.find((a) => animalInStay(a, line.animal));
 		if (agreement && (agreement.currency !== sale.currency || sale.date < agreement.start_date)) throw new Error(`${line.tag}: revisá moneda y fecha del acuerdo.`);
 		line.agreement = agreement?.id ?? null; line.agreement_version = agreement?.updated_at ?? null;
 		if (agreement && !line.agreement_version) throw new Error('Sincronizá el acuerdo antes de vender.');
